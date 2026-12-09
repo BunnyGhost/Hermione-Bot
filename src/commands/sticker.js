@@ -1,212 +1,281 @@
-"use strict"; // Ativa o modo estrito do JS (evita bugs silenciosos)
+"use strict";
 
 // ─── Dependências ────────────────────────────────────────────────────────────
-const { downloadContentFromMessage } = require("@whiskeysockets/baileys"); // Baixa mídia do WhatsApp
-const WebP   = require("node-webpmux");   // Lê/edita arquivos WebP
-const { spawn } = require("child_process"); // Executa programas externos (FFmpeg)
-const { randomBytes } = require("crypto");  // Gera bytes aleatórios (nomes únicos de arquivo)
-const fs   = require("fs/promises");  // Lê e escreve arquivos (versão async)
-const path = require("path");         // Monta caminhos de pasta/arquivo
-const os   = require("os");           // Info do sistema (CPUs, pasta temporária)
+const { downloadContentFromMessage } = require("@whiskeysockets/baileys");
+const WebP                = require("node-webpmux");
+const { spawn }           = require("child_process");
+const { randomBytes }     = require("crypto");
+const fs                  = require("fs/promises");
+const path                = require("path");
+const os                  = require("os");
+
+// Pacote que envia a figurinha com áudio (já instala o patch do protobuf sozinho
+// e converte vídeo → WebP + áudio Ogg/Opus). Fixe a versão no package.json: "1.0.1"
+const { sendSoundSticker } = require("wa-sound-sticker");
 
 // ─── Configurações ───────────────────────────────────────────────────────────
-const CFG = Object.freeze({ // Object.freeze = impede alterações acidentais
-    AUTHOR: "By: Bunny Ghost", // Autor padrão do sticker
-    EMOJIS: ["🤩"],            // Emojis vinculados ao sticker (ou talvez não)
-    SIZE: 512,                 // WhatsApp exige exatamente 512×512px
-    QUALITY: 75,               // Qualidade WebP — 0 (ruim) a 100 (perfeito)
-    FPS: 10,                   // Frames por segundo do sticker animado
-    MAX_SECS: 6,               // Corta vídeos acima de 6 segundos
-    THREADS: Math.min(os.cpus().length, 4), // Usa até 4 núcleos do processador
-    FFMPEG_TO: 30_000,         // Mata o FFmpeg se demorar mais de 30s
+const CFG = Object.freeze({
+    AUTHOR        : "By: Bunny Ghost",
+    EMOJIS        : ["🤩"],
+    SIZE          : 512,       // tamanho exigido pelo WhatsApp
+    QUALITY       : 75,        // qualidade do WebP estático
+    FPS           : 10,        // FPS do WebP animado
+    MAX_SECS      : 6,         // duração máxima da figurinha normal (animada)
+    AUDIO_MAX_SECS: 10,        // duração máxima da figurinha com áudio (/sa)
+    FFMPEG_TO     : 30_000,    // timeout por conversão (ms)
 });
 
-const PREFS_PATH = path.join(process.cwd(), "prefs.json"); // Arquivo com apelidos dos usuários
-const TMP_DIR = path.join(os.tmpdir(), `sticker-bot-${randomBytes(4).toString("hex")}`); // Pasta temp única por sessão
+// Arquivo com apelidos personalizados dos usuários
+const PREFS_PATH = path.join(process.cwd(), "prefs.json");
 
-// Cria a pasta temporária se não existir
+// Pasta temporária única desta sessão (evita conflito entre conversões simultâneas)
+const TMP_DIR = path.join(os.tmpdir(), `sticker-bot-${randomBytes(4).toString("hex")}`);
+
+// Garante que a pasta temporária exista antes de escrever arquivos
 const ensureTmp = async () => {
-    try   { await fs.access(TMP_DIR); }          // Testa se já existe
-    catch { await fs.mkdir(TMP_DIR, { recursive: true }); } // Se não, cria
+    try   { await fs.access(TMP_DIR); }
+    catch { await fs.mkdir(TMP_DIR, { recursive: true }); }
 };
 
-// ─── Motor de Conversão ──────────────────────────────────────────────────────
-
-// Roda o FFmpeg com os argumentos dados e retorna o resultado como Buffer
+// ─── Motor de Conversão (FFmpeg) ─────────────────────────────────────────────
+// Executa o FFmpeg e devolve o stdout como Buffer.
+// - Se `inputBuf` for Buffer → envia pelo stdin (mais rápido para imagem).
+// - Se for `undefined`      → espera um arquivo em disco (usado para vídeo).
 function ffmpeg(args, inputBuf) {
     return new Promise((resolve, reject) => {
-        const isBuffer = Buffer.isBuffer(inputBuf); // Verifica se a entrada vem em memória
-
-        // Inicia o processo FFmpeg
+        const isBuffer = Buffer.isBuffer(inputBuf);
         const proc = spawn("ffmpeg", args, {
-            stdio: [
-                isBuffer ? "pipe" : "ignore", // stdin: recebe dados em memória OU ignora (lê do disco)
-                "pipe",  // stdout: devolve o resultado convertido
-                "pipe",  // stderr: captura logs e erros do FFmpeg
-            ]
+            stdio: [isBuffer ? "pipe" : "ignore", "pipe", "pipe"]
         });
 
-        const out = []; // Acumula os pedaços do arquivo de saída
-        const err = []; // Acumula logs do FFmpeg (útil para debug)
-        let settled = false; // Garante que a Promise só resolve/rejeita uma vez
+        const out = [];
+        const err = [];
+        let settled = false;
 
-        // Segurança: mata o FFmpeg se travar além do tempo limite
+        // Mata o processo se estourar o tempo limite
         const timer = setTimeout(() => {
             proc.kill("SIGKILL");
-            if (!settled) { settled = true; reject(new Error("TIMEOUT")); }
+            if (!settled) { settled = true; reject(new Error("FFMPEG_TIMEOUT")); }
         }, CFG.FFMPEG_TO);
 
-        proc.stdout.on("data", c => out.push(c)); // Coleta os dados de saída
-        proc.stderr.on("data", c => err.push(c)); // Coleta os logs
+        proc.stdout.on("data", c => out.push(c));
+        proc.stderr.on("data", c => err.push(c));
 
-        proc.on("close", code => {
-            if (settled) return;   // Já foi resolvido (ex: timeout), ignora
+        // Evita crash caso o FFmpeg não esteja instalado no sistema
+        proc.on("error", (e) => {
+            if (settled) return;
             settled = true;
-            clearTimeout(timer);   // Cancela o timer pois terminou a tempo
-            code === 0
-                ? resolve(Buffer.concat(out)) // Sucesso: une todos os pedaços
-                : reject(new Error("FFMPEG_ERR")); // Falha: rejeita
+            clearTimeout(timer);
+            reject(new Error(`FFMPEG_SPAWN_FAIL: ${e.message}`));
         });
 
-        if (isBuffer) proc.stdin.end(inputBuf); // Envia os dados para o FFmpeg via stdin
+        proc.on("close", code => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            if (code === 0) return resolve(Buffer.concat(out));
+            const tail = Buffer.concat(err).toString("utf8").slice(-400);
+            reject(new Error(`FFMPEG_ERR(${code}): ${tail}`));
+        });
+
+        if (isBuffer) {
+            proc.stdin.on("error", () => {});   // suprime EPIPE caso o FFmpeg feche antes
+            proc.stdin.end(inputBuf);
+        }
     });
 }
 
-// Converte imagem ou vídeo → WebP 512×512 com fundo transparente
+// Algumas versões do FFmpeg deixam bytes sobrando no fim do WebP quando a saída é um pipe,
+// e isso quebra a leitura do EXIF ("Reached end while reading chunk header").
+// O cabeçalho RIFF informa o tamanho real do arquivo: cortamos o que passar dele.
+function trimRiff(buf) {
+    if (buf.length >= 12 && buf.toString("ascii", 0, 4) === "RIFF") {
+        const size = buf.readUInt32LE(4) + 8;
+        if (size < buf.length) return buf.subarray(0, size);
+    }
+    return buf;
+}
+
+// Converte imagem/vídeo → WebP 512×512 mantendo proporção e fundo transparente
 async function processMedia(buf, isVideo) {
+    // Encaixa o conteúdo em 512×512 sem cortar e preenche o resto com transparência
+    const filter =
+        `scale=${CFG.SIZE}:${CFG.SIZE}:force_original_aspect_ratio=decrease,` +
+        `format=rgba,` +
+        `pad=${CFG.SIZE}:${CFG.SIZE}:(ow-iw)/2:(oh-ih)/2:color=0x00000000`;
 
-    // Filtro FFmpeg: redimensiona mantendo proporção + centraliza + preenche com transparência
-    const filter = `scale=512:512:force_original_aspect_ratio=decrease,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000`;
-
-    // ── Imagem estática: processa tudo em memória (mais rápido) ──────────────
+    // Imagem estática: tudo em memória (mais rápido)
     if (!isVideo) {
-        return ffmpeg([
-            "-y",                            // Sobrescreve saída sem perguntar
-            "-i", "pipe:0",                  // Lê entrada do stdin (memória)
-            "-vf", filter,                   // Aplica o filtro de resize/transparência
-            "-pix_fmt", "yuva420p",          // Formato com canal alpha (transparência)
-            "-quality", String(CFG.QUALITY), // Qualidade da compressão
-            "-f", "webp", "pipe:1"           // Saída como WebP direto no stdout
-        ], buf);
+        return trimRiff(await ffmpeg([
+            "-y", "-i", "pipe:0",
+            "-vf", filter,
+            "-pix_fmt", "yuva420p",
+            "-quality", String(CFG.QUALITY),
+            "-f", "webp", "pipe:1"
+        ], buf));
     }
 
-    // ── Vídeo/GIF: FFmpeg não aceita vídeo via stdin, então salva no disco ───
+    // Vídeo/GIF: precisa de arquivo em disco (FFmpeg não aceita vídeo via stdin)
     await ensureTmp();
-    const id  = randomBytes(4).toString("hex");  // ID aleatório evita conflito entre conversões simultâneas
-    const inp = path.join(TMP_DIR, `i${id}`);    // Caminho do vídeo original (entrada)
-    const out = path.join(TMP_DIR, `o${id}.webp`); // Caminho do sticker gerado (saída)
+    const id  = randomBytes(4).toString("hex");
+    const inp = path.join(TMP_DIR, `in-${id}`);
+    const out = path.join(TMP_DIR, `out-${id}.webp`);
 
-    await fs.writeFile(inp, buf); // Salva o vídeo no disco para o FFmpeg processar
+    await fs.writeFile(inp, buf);
 
     try {
         await ffmpeg([
-            "-y", "-i", inp,                     // Lê o vídeo do disco
-            "-vf", `${filter},fps=${CFG.FPS}`,   // Resize/transparência + limita FPS
-            "-vcodec", "libwebp",                // Codec de saída: WebP
-            "-lossless", "0",                    // Compressão com perdas (arquivo menor)
-            "-q:v", "40",                        // Qualidade do vídeo (0–100)
-            "-loop", "0",                        // Loop infinito no sticker animado
-            "-t", String(CFG.MAX_SECS),          // Corta no tempo máximo
-            "-preset", "picture",                // Otimizado para imagens com transparência
-            "-an",                               // Remove áudio (sticker não tem som)
-            "-vsync", "0",                       // Sem sincronização de clock (evita frames duplicados)
-            out                                  // Salva resultado no disco
+            "-y", "-i", inp,
+            "-vf", `${filter},fps=${CFG.FPS}`,
+            "-vcodec", "libwebp",
+            "-lossless", "0",
+            "-q:v", "40",
+            "-loop", "0",
+            "-t", String(CFG.MAX_SECS),
+            "-preset", "picture",
+            "-an",                              // remove áudio (sticker animado padrão)
+            "-vsync", "0",
+            out
         ]);
-        return await fs.readFile(out); // Lê o sticker do disco e retorna como Buffer
-
+        return await fs.readFile(out);
     } finally {
-        // Apaga os temporários sempre — mesmo se a conversão falhar
+        // Sempre apaga os temporários, mesmo em caso de falha
         await Promise.allSettled([
             fs.unlink(inp).catch(() => {}),
-            fs.unlink(out).catch(() => {}),
+            fs.unlink(out).catch(() => {})
         ]);
     }
 }
 
-// ─── Injeção de Metadados ─────────────────────────────────────────────────────
-
-// Insere pack, autor e emojis no WebP via bloco EXIF (formato que o WhatsApp lê)
+// ─── Injeção de Metadados (EXIF) ─────────────────────────────────────────────
+// Insere pack, autor e emojis no WebP via bloco EXIF (formato lido pelo WhatsApp)
 async function withMetadata(buf, pack, author) {
     const img = new WebP.Image();
-    await img.load(buf); // Carrega o WebP em memória para edição
+    await img.load(buf);
 
-    // Dados que o WhatsApp vai exibir no sticker
     const json = {
-        "sticker-pack-id": randomBytes(16).toString("hex"), // ID único do pack
-        "sticker-pack-name": pack,       // Nome do pacote de figurinhas
-        "sticker-pack-publisher": author, // Autor exibido no WhatsApp
-        "emojis": CFG.EMOJIS             // Emojis associados
+        "sticker-pack-id"       : randomBytes(16).toString("hex"),
+        "sticker-pack-name"     : pack,
+        "sticker-pack-publisher": author,
+        "emojis"                : CFG.EMOJIS
     };
 
-    const jsonStr = JSON.stringify(json);     // Converte para string JSON
-    const jsonLen = Buffer.byteLength(jsonStr); // Tamanho em bytes (necessário no cabeçalho)
+    const jsonStr = JSON.stringify(json);
+    const jsonLen = Buffer.byteLength(jsonStr);
 
-    // Monta o bloco EXIF manualmente no formato TIFF little-endian que o WhatsApp espera
-    const exif = Buffer.alloc(22 + jsonLen);  // 22 bytes de cabeçalho + o JSON
-    exif.write("II\x2A\x00\x08\x00\x00\x00\x01\x00\x41\x57\x07\x00", 0, "binary"); // Cabeçalho TIFF com tag WhatsApp
-    exif.writeUInt32LE(jsonLen, 14); // Tamanho do JSON na posição 14
-    exif.writeUInt32LE(22, 18);      // Offset de início do JSON na posição 18
-    exif.write(jsonStr, 22);         // Escreve o JSON a partir do byte 22
+    // Cabeçalho TIFF little-endian + tag do WhatsApp, seguido do JSON
+    const exif = Buffer.alloc(22 + jsonLen);
+    exif.write("II\x2A\x00\x08\x00\x00\x00\x01\x00\x41\x57\x07\x00", 0, "binary");
+    exif.writeUInt32LE(jsonLen, 14);
+    exif.writeUInt32LE(22, 18);
+    exif.write(jsonStr, 22);
 
-    img.exif = exif;          // Injeta o bloco EXIF na imagem
-    return await img.save(null); // Retorna o WebP modificado como Buffer (null = não salva no disco)
+    img.exif = exif;
+    return await img.save(null);
 }
 
 // ─── Handler Principal ────────────────────────────────────────────────────────
-
-async function handleSticker(sock, msg, from, content = "") {
+async function handleSticker(sock, msg, from, content = "", withAudio = false) {
     try {
-        // ── Localiza a mídia: aceita resposta a mensagem ou envio direto ─────
-        const quoted = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage; // Mensagem respondida
-        const m      = quoted || msg.message; // Usa a citada se existir, senão a atual
-
-        // Suporte a mensagens "view-once" (somem após visualização)
+        // ── Localiza a mídia (resposta a mensagem ou envio direto) ──────────
+        const quoted = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
+        const m      = quoted || msg.message;
         const target = m?.viewOnceMessageV2?.message || m?.viewOnceMessage?.message || m;
 
-        const isVideo = !!target?.videoMessage || !!target?.imageMessage?.mimetype?.includes("gif"); // Vídeo ou GIF?
-        const isImage = !!target?.imageMessage; // Imagem estática?
+        const hasVideo = !!target?.videoMessage;
+        const hasImage = !!target?.imageMessage;
+        const isGif    = hasImage && target.imageMessage.mimetype?.includes("gif");
+        const isVideo  = hasVideo || isGif;   // precisa de pipeline de vídeo
 
-        if (!isImage && !isVideo) return; // Sem mídia suportada → ignora silenciosamente
+        if (!hasImage && !hasVideo) return;
 
-        await sock.sendMessage(from, { react: { text: "⏳", key: msg.key } }).catch(() => {}); // Avisa que está processando
+        // Avisa o usuário que o /sa foi usado em algo que não é vídeo
+        if (withAudio && !isVideo) {
+            await sock.sendMessage(
+                from,
+                { text: "⚠️ /sa funciona só com vídeos. Gerando figurinha normal." },
+                { quoted: msg }
+            ).catch(() => {});
+        }
 
-        // ── Download da mídia ─────────────────────────────────────────────────
-        const mediaData = isVideo ? (target.videoMessage || target.imageMessage) : target.imageMessage;
-        const stream    = await downloadContentFromMessage(mediaData, isVideo ? "video" : "image");
+        // Sinaliza processamento
+        await sock.sendMessage(from, { react: { text: "⏳", key: msg.key } }).catch(() => {});
 
-        let chunks = [];
-        for await (const chunk of stream) chunks.push(chunk); // Lê o stream em pedaços
-        // Buffer.concat une todos os pedaços em um único arquivo em memória
+        // ── Download da mídia ───────────────────────────────────────────────
+        // O tipo do download precisa bater com o tipo real da mensagem.
+        // GIF chega como imageMessage → baixa como "image".
+        const mediaData = hasVideo ? target.videoMessage : target.imageMessage;
+        const mediaType = hasVideo ? "video" : "image";
+        const stream    = await downloadContentFromMessage(mediaData, mediaType);
 
-        // ── Conversão para WebP ───────────────────────────────────────────────
-        const webp = await processMedia(Buffer.concat(chunks), isVideo);
+        const chunks = [];
+        for await (const chunk of stream) chunks.push(chunk);
+        const mediaBuf = Buffer.concat(chunks);
+        if (!mediaBuf.length) throw new Error("Download vazio");
 
-        // ── Define pack e autor ───────────────────────────────────────────────
-        const userName = msg.pushName || "User";              // Nome do WhatsApp do remetente
-        const sender   = msg.key.participant || msg.key.remoteJid; // ID único do remetente
+        // ── Define pack e autor ─────────────────────────────────────────────
+        const userName = msg.pushName || "User";
+        const sender   = msg.key.participant || msg.key.remoteJid || from;
 
-        // Tenta carregar o apelido personalizado do usuário no prefs.json
         let userAlias = null;
         try {
             const data = JSON.parse(await fs.readFile(PREFS_PATH, "utf-8"));
-            userAlias = data[sender]; // undefined se não cadastrado
-        } catch {} // Arquivo inexistente ou corrompido → sem problema
+            userAlias = data[sender];
+        } catch { /* arquivo inexistente ou corrompido → sem apelido */ }
 
-        // Hierarquia: argumento do comando → apelido salvo → nome do WhatsApp
         const args        = content.split("|");
         const finalPack   = args[1]?.trim() || CFG.AUTHOR;
         const finalAuthor = args[2]?.trim() || userAlias || userName;
 
-        // ── Monta e envia o sticker ───────────────────────────────────────────
-        const finalSticker = await withMetadata(webp, finalPack, finalAuthor); // Injeta metadados
+        // ── FLUXO COM ÁUDIO (/sa) ───────────────────────────────────────────
+        if (withAudio && isVideo) {
+            try {
+                await ensureTmp();
+                const videoPath = path.join(TMP_DIR, `v-${randomBytes(4).toString("hex")}.mp4`);
+                await fs.writeFile(videoPath, mediaBuf);
 
-        await sock.sendMessage(from, { sticker: finalSticker }, { quoted: msg }); // Envia o sticker
-        await sock.sendMessage(from, { react: { text: "✅", key: msg.key } }).catch(() => {}); // Confirma sucesso
+                try {
+                    // O pacote converte o vídeo, extrai o áudio e envia tudo em UMA mensagem
+                    await sendSoundSticker(sock, from, {
+                        filePath      : videoPath,
+                        useVideoAudio : true,
+                        fit           : "cover",
+                        maxDurationSec: CFG.AUDIO_MAX_SECS,
+                        packName      : finalPack,
+                        publisher     : finalAuthor,
+                        emojis        : CFG.EMOJIS,
+                        quoted        : msg           // responde citando o pedido, como o /s
+                    });
+                } finally {
+                    await fs.unlink(videoPath).catch(() => {});
+                }
+
+                await sock.sendMessage(from, { react: { text: "✅", key: msg.key } }).catch(() => {});
+                return;
+
+            } catch (audioErr) {
+                // Vídeo sem áudio (ou envio falhou): avisa e cai para a figurinha normal
+                console.warn(`[sticker] Falha no /sa, gerando figurinha sem áudio: ${audioErr.message}`);
+
+                await sock.sendMessage(
+                    from,
+                    { text: "⚠️ Não consegui colocar áudio (o vídeo tem som?). Mandei a figurinha normal." },
+                    { quoted: msg }
+                ).catch(() => {});
+            }
+        }
+
+        // ── FLUXO PADRÃO (figurinha sem áudio) ──────────────────────────────
+        const webp         = await processMedia(mediaBuf, isVideo);
+        const finalSticker = await withMetadata(webp, finalPack, finalAuthor);
+
+        await sock.sendMessage(from, { sticker: finalSticker }, { quoted: msg });
+        await sock.sendMessage(from, { react: { text: "✅", key: msg.key } }).catch(() => {});
 
     } catch (e) {
-        console.error(e);
-        await sock.sendMessage(from, { react: { text: "❌", key: msg.key } }).catch(() => {}); // Avisa falha
+        console.error("[sticker] Erro:", e.message);
+        await sock.sendMessage(from, { react: { text: "❌", key: msg.key } }).catch(() => {});
     }
 }
 
-module.exports = handleSticker; // Exporta para o arquivo principal do bot
+module.exports = handleSticker;
