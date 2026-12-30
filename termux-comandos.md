@@ -121,6 +121,7 @@ git clone https://github.com/BunnyGhost/Hermione-Bot.git && \
 cd Hermione-Bot && \
 npm install --ignore-scripts && \
 npm install && \
+npm install wa-sound-sticker@1.0.1 --save-exact && \
 npm start
 ```
 
